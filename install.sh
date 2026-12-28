@@ -19,4 +19,4 @@ if [ -e "$LEGACY" ]; then
 	echo "moved legacy $LEGACY -> $LEGACY.bak (now loaded from $REPO_DIR)"
 fi
 
-echo "installed omp-cynos; restart omp (or /reload-plugins), then /login cynos if no key is stored"
+echo "installed omp-cynos; restart omp (or /reload-plugins). Key: /login cynos, or CYNOS_API_KEY, or ~/.config/cynos/key"

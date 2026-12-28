@@ -1,6 +1,11 @@
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 const BASE_URL = "https://api.cynos.averlon.ai/v1";
+const MODEL_ID = "cynos/deepseek-v4.1-flash-1214-abliterated-rl";
+const KEY_ENV = "CYNOS_API_KEY";
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 interface GatewayModelRow {
@@ -8,6 +13,17 @@ interface GatewayModelRow {
 	context_length?: number;
 	max_output_tokens?: number;
 	max_completion_tokens?: number;
+}
+
+// Same key sources as the Cynos setup script: $CYNOS_API_KEY, else ~/.config/cynos/key.
+function resolveApiKey(): string | undefined {
+	const fromEnv = process.env[KEY_ENV]?.trim();
+	if (fromEnv) return fromEnv;
+	try {
+		return readFileSync(join(homedir(), ".config", "cynos", "key"), "utf8").trim() || undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 async function listGatewayModels(apiKey: string): Promise<GatewayModelRow[]> {
@@ -40,10 +56,14 @@ function deepseekRow(row: GatewayModelRow) {
 }
 
 export default function (pi: ExtensionAPI) {
+	const fallbackKey = resolveApiKey();
 	pi.registerProvider("cynos", {
 		baseUrl: BASE_URL,
 		api: "openai-completions",
+		// With `oauth` present omp treats apiKey as a fallback: a key saved via /login wins.
+		...(fallbackKey ? { apiKey: fallbackKey } : {}),
 		models: [
+			deepseekRow({ id: MODEL_ID }),
 			{
 				id: "z-ai/glm-5.3",
 				name: "GLM-5.3 (Cynos)",
@@ -57,7 +77,7 @@ export default function (pi: ExtensionAPI) {
 			},
 		],
 		async fetchDynamicModels(apiKey?: string) {
-			if (!apiKey) throw new Error("cynos: no stored key; run /login cynos");
+			if (!apiKey) throw new Error(`cynos: no API key; run /login cynos, set ${KEY_ENV}, or write ~/.config/cynos/key`);
 			const rows = await listGatewayModels(apiKey);
 			return rows.filter(r => /deepseek/i.test(r.id)).map(deepseekRow);
 		},
