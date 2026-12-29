@@ -4,15 +4,20 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 const BASE_URL = "https://api.cynos.averlon.ai/v1";
-const MODEL_ID = "cynos/deepseek-v4.1-flash-1214-abliterated-rl";
 const KEY_ENV = "CYNOS_API_KEY";
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+// omp's effort levels, in the lowest-first order it requires.
+const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 interface GatewayModelRow {
 	id: string;
+	name?: string;
 	context_length?: number;
+	max_input_tokens?: number;
 	max_output_tokens?: number;
-	max_completion_tokens?: number;
+	top_provider?: { max_completion_tokens?: number };
+	architecture?: { input_modalities?: string[]; output_modalities?: string[] };
+	reasoning?: { supported_efforts?: string[]; default_effort?: string };
 }
 
 // Same key sources as the Cynos setup script: $CYNOS_API_KEY, else ~/.config/cynos/key.
@@ -37,21 +42,37 @@ async function listGatewayModels(apiKey: string): Promise<GatewayModelRow[]> {
 	return body.data ?? [];
 }
 
-function deepseekRow(row: GatewayModelRow) {
-	const id = row.id;
-	const isV4 = /v4/i.test(id);
-	const reasoning = /v4|r1|reasoner|thinking|v3\.[12]/i.test(id);
-	const positive = (n: unknown) => (typeof n === "number" && n > 0 ? n : undefined);
+const baseName = (id: string) => id.slice(id.lastIndexOf("/") + 1);
+
+// Cynos lists its own fine-tunes with only an id and pricing. They are named after the model they
+// derive from (cynos/glm-5.3-flash-ab-rl -> z-ai/glm-5.3-flash), so take the metadata from there.
+function withUpstreamMetadata(row: GatewayModelRow, roster: GatewayModelRow[]): GatewayModelRow {
+	if (row.architecture) return row;
+	const name = baseName(row.id);
+	let upstream: GatewayModelRow | undefined;
+	for (const candidate of roster) {
+		if (!candidate.architecture || !name.startsWith(`${baseName(candidate.id)}-`)) continue;
+		if (!upstream || baseName(candidate.id).length > baseName(upstream.id).length) upstream = candidate;
+	}
+	return { ...upstream, name: undefined, ...row };
+}
+
+function toModel(row: GatewayModelRow) {
+	const { architecture, reasoning } = row;
+	const efforts = EFFORTS.filter(e => reasoning?.supported_efforts?.includes(e));
+	const defaultLevel = efforts.find(e => e === reasoning?.default_effort);
 	return {
-		id,
-		name: `${id} (Cynos)`,
-		api: "openai-completions",
-		reasoning,
-		input: ["text"],
+		id: row.id,
+		name: `${row.name ?? row.id} (Cynos)`,
+		// Decision models reject chat/completions; the gateway's /decisions takes OpenAI's Decisions format (omp's judge role).
+		api: architecture?.output_modalities?.includes("decisions") ? "openai-decisions" : "openai-completions",
+		reasoning: reasoning !== undefined,
+		// Without advertised efforts, omp's catalog policy picks the levels.
+		...(efforts.length > 0 ? { thinking: { mode: "effort", efforts, ...(defaultLevel ? { defaultLevel } : {}) } } : {}),
+		input: architecture?.input_modalities?.includes("image") ? ["text", "image"] : ["text"],
 		cost: ZERO_COST,
-		contextWindow: positive(row.context_length) ?? (isV4 ? 1_000_000 : 128_000),
-		maxTokens: positive(row.max_output_tokens) ?? positive(row.max_completion_tokens) ?? (isV4 ? 384_000 : 32_768),
-		tokenizer: "deepseek-v3",
+		contextWindow: row.max_input_tokens ?? row.context_length ?? 128_000,
+		maxTokens: row.max_output_tokens ?? row.top_provider?.max_completion_tokens ?? 32_768,
 	};
 }
 
@@ -62,24 +83,10 @@ export default function (pi: ExtensionAPI) {
 		api: "openai-completions",
 		// With `oauth` present omp treats apiKey as a fallback: a key saved via /login wins.
 		...(fallbackKey ? { apiKey: fallbackKey } : {}),
-		models: [
-			deepseekRow({ id: MODEL_ID }),
-			{
-				id: "z-ai/glm-5.3",
-				name: "GLM-5.3 (Cynos)",
-				api: "openai-completions",
-				reasoning: true,
-				input: ["text"],
-				cost: ZERO_COST,
-				contextWindow: 1_000_000,
-				maxTokens: 131_072,
-				tokenizer: "glm5",
-			},
-		],
 		async fetchDynamicModels(apiKey?: string) {
 			if (!apiKey) throw new Error(`cynos: no API key; run /login cynos, set ${KEY_ENV}, or write ~/.config/cynos/key`);
-			const rows = await listGatewayModels(apiKey);
-			return rows.filter(r => /deepseek/i.test(r.id)).map(deepseekRow);
+			const roster = await listGatewayModels(apiKey);
+			return roster.map(row => toModel(withUpstreamMetadata(row, roster)));
 		},
 		oauth: {
 			name: "Cynos (Averlon)",
